@@ -21,19 +21,27 @@ import {
   deleteUserFromSupabase,
   syncUsersFromSupabase,
   syncCategoriesFromSupabase,
-  syncProductsFromSupabase,
+  syncProductsLiteFromSupabase,
+  syncProductImagesByIdsFromSupabase,
   syncOrdersFromSupabase,
   syncTablesFromSupabase,
   syncComandasFromSupabase,
   syncCustomersFromSupabase,
   syncWaitersFromSupabase,
   syncDriversFromSupabase,
-  syncStoreSettingsFromSupabase,
+  syncStoreSettingsLiteFromSupabase,
+  syncStoreLogoFromSupabase,
   purgeLegacyDemoRecordsFromSupabase,
   exportAllDataToSupabase,
   subscribeToSupabaseChanges,
   CloudSyncTable,
 } from '../services/supabaseService';
+import {
+  getCachedImagesMap,
+  saveCachedImagesBatch,
+  deleteCachedImage,
+  STORE_LOGO_CACHE_KEY,
+} from '../utils/imageCache';
 import {
   filterNonDemoCategories,
   filterNonDemoComandas,
@@ -262,7 +270,7 @@ interface AppContextType {
   exportDatabaseJSON: () => void;
   importDatabaseJSON: (jsonString: string) => boolean;
   performManualBackup: () => void;
-  syncNowFromSupabase: (options?: { force?: boolean; tables?: CloudSyncTable[] }) => Promise<boolean>;
+  syncNowFromSupabase: (options?: { force?: boolean; tables?: CloudSyncTable[]; refreshMedia?: boolean }) => Promise<boolean>;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -282,6 +290,22 @@ const loadFromStorage = <T,>(key: string, fallback: T): T => {
     console.warn(`[Storage] Erro ao carregar '${key}' do localStorage:`, err);
     return fallback;
   }
+};
+
+// Strip large base64 Data URLs before persisting to localStorage (IndexedDB handles heavy media)
+const stripLargeDataImage = (img?: string): string => {
+  if (!img) return '';
+  if (img.startsWith('data:') && img.length > 4096) return '';
+  return img;
+};
+
+const serializeProductsForStorage = (list: Product[]): string =>
+  JSON.stringify(list.map((p) => (p.image && p.image.startsWith('data:') && p.image.length > 4096 ? { ...p, image: '' } : p)));
+
+const serializeSettingsForStorage = (st: StoreSettings): string => {
+  const full = JSON.stringify(st);
+  if (full.length <= 250000) return full;
+  return JSON.stringify({ ...st, logoUrl: stripLargeDataImage(st.logoUrl) });
 };
 
 // Helper to broadcast state sync across open tabs, windows and local components
@@ -482,11 +506,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [waiters, setWaiters] = useState<Waiter[]>(() => loadFromStorage('fzp_waiters', INITIAL_WAITERS));
   const [drivers, setDrivers] = useState<DeliveryDriver[]>(() => loadFromStorage('fzp_drivers', INITIAL_DRIVERS));
 
-  // Auto-Save Effects (Run whenever state updates)
+  // Auto-Save Effects (Run whenever state updates; keep localStorage small & fast)
   useEffect(() => { writeStorageSilent('fzp_users', JSON.stringify(users)); }, [users]);
-  useEffect(() => { writeStorageSilent('fzp_settings', JSON.stringify(settings)); }, [settings]);
+  useEffect(() => { writeStorageSilent('fzp_settings', serializeSettingsForStorage(settings)); }, [settings]);
   useEffect(() => { writeStorageSilent('fzp_categories', JSON.stringify(categories)); }, [categories]);
-  useEffect(() => { writeStorageSilent('fzp_products', JSON.stringify(products)); }, [products]);
+  useEffect(() => { writeStorageSilent('fzp_products', serializeProductsForStorage(products)); }, [products]);
   useEffect(() => { writeStorageSilent('fzp_customers', JSON.stringify(customers)); }, [customers]);
   useEffect(() => { writeStorageSilent('fzp_orders', JSON.stringify(orders)); }, [orders]);
   useEffect(() => { writeStorageSilent('fzp_tables', JSON.stringify(tables)); }, [tables]);
@@ -599,6 +623,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         applySyncedData(setProducts, raw, (list: Product[]) =>
           list.map((p) => ({
             ...p,
+            image: p.image || imageCacheRef.current[p.id] || '',
             extraGroupIds: p.extraGroupIds || [],
             customExtras: p.customExtras || [],
           }))
@@ -688,6 +713,125 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   viewModeRef.current = viewMode;
   const settingsRef = React.useRef<StoreSettings>(settings);
   settingsRef.current = settings;
+  const productsRef = React.useRef<Product[]>(products);
+  productsRef.current = products;
+
+  // In-memory + IndexedDB media cache for instant startup & non-blocking background hydration
+  const imageCacheRef = React.useRef<Record<string, string>>({});
+  const hydratedMediaIdsRef = React.useRef<Set<string>>(new Set());
+  const isHydratingMediaRef = React.useRef<boolean>(false);
+
+  // Hydrate cached product images & store logo from IndexedDB immediately on mount (~10ms)
+  useEffect(() => {
+    let active = true;
+    getCachedImagesMap().then((cachedMap) => {
+      if (!active || !cachedMap) return;
+      const keys = Object.keys(cachedMap);
+      if (keys.length === 0) return;
+
+      imageCacheRef.current = { ...imageCacheRef.current, ...cachedMap };
+      keys.forEach((k) => hydratedMediaIdsRef.current.add(k));
+
+      const cachedLogo = cachedMap[STORE_LOGO_CACHE_KEY];
+      if (cachedLogo) {
+        setSettings((prev) => (prev.logoUrl ? prev : { ...prev, logoUrl: cachedLogo }));
+      }
+
+      setProducts((prev) => {
+        let changed = false;
+        const next = prev.map((p) => {
+          if (!p.image && cachedMap[p.id]) {
+            changed = true;
+            return { ...p, image: cachedMap[p.id] };
+          }
+          return p;
+        });
+        return changed ? next : prev;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const hydrateMissingMediaFromCloud = useCallback(
+    async (options?: { forceProductIds?: string[]; forceLogo?: boolean }) => {
+      // Skip heavy image downloads while sitting unauthenticated on the Login Screen
+      if (!currentUserRef.current && viewModeRef.current !== 'public' && !options?.forceProductIds?.length) {
+        return;
+      }
+      if (isHydratingMediaRef.current) return;
+
+      const currentProducts = productsRef.current || [];
+      const targetProductIds =
+        options?.forceProductIds && options.forceProductIds.length > 0
+          ? options.forceProductIds
+          : currentProducts
+              .filter((p) => !p.image && !imageCacheRef.current[p.id] && !hydratedMediaIdsRef.current.has(p.id))
+              .map((p) => p.id);
+
+      const needLogo =
+        Boolean(options?.forceLogo) ||
+        (!settingsRef.current.logoUrl &&
+          !imageCacheRef.current[STORE_LOGO_CACHE_KEY] &&
+          !hydratedMediaIdsRef.current.has(STORE_LOGO_CACHE_KEY));
+
+      if (targetProductIds.length === 0 && !needLogo) return;
+
+      isHydratingMediaRef.current = true;
+      try {
+        if (needLogo) {
+          const remoteLogo = await syncStoreLogoFromSupabase();
+          if (remoteLogo !== null) {
+            hydratedMediaIdsRef.current.add(STORE_LOGO_CACHE_KEY);
+            imageCacheRef.current[STORE_LOGO_CACHE_KEY] = remoteLogo;
+            saveCachedImagesBatch({ [STORE_LOGO_CACHE_KEY]: remoteLogo }).catch(() => {});
+            setSettings((prev) => (prev.logoUrl === remoteLogo ? prev : { ...prev, logoUrl: remoteLogo }));
+          }
+        }
+
+        const CHUNK_SIZE = 6;
+        const chunks: string[][] = [];
+        for (let i = 0; i < targetProductIds.length; i += CHUNK_SIZE) {
+          chunks.push(targetProductIds.slice(i, i + CHUNK_SIZE));
+        }
+
+        for (let i = 0; i < chunks.length; i += 2) {
+          const pair = chunks.slice(i, i + 2);
+          const results = await Promise.all(pair.map((ids) => syncProductImagesByIdsFromSupabase(ids)));
+          const mergedBatch: Record<string, string> = {};
+
+          results.forEach((batchMap, idx) => {
+            if (batchMap) {
+              pair[idx].forEach((id) => hydratedMediaIdsRef.current.add(id));
+              Object.entries(batchMap).forEach(([id, img]) => {
+                imageCacheRef.current[id] = img;
+                mergedBatch[id] = img;
+              });
+            }
+          });
+
+          if (Object.keys(mergedBatch).length > 0) {
+            saveCachedImagesBatch(mergedBatch).catch(() => {});
+            setProducts((prev) => {
+              let changed = false;
+              const next = prev.map((p) => {
+                if (mergedBatch[p.id] !== undefined && p.image !== mergedBatch[p.id]) {
+                  changed = true;
+                  return { ...p, image: mergedBatch[p.id] };
+                }
+                return p;
+              });
+              return changed ? next : prev;
+            });
+          }
+        }
+      } finally {
+        isHydratingMediaRef.current = false;
+      }
+    },
+    []
+  );
 
   const isEntityMutationProtected = useCallback((table: CloudSyncTable): boolean => {
     const pending = pendingWritesRef.current[table] || 0;
@@ -723,7 +867,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const syncTablesFromCloud = useCallback(
     async (
       targetTables?: CloudSyncTable[],
-      options?: { isInitial?: boolean; force?: boolean }
+      options?: { isInitial?: boolean; force?: boolean; refreshMedia?: boolean }
     ): Promise<boolean> => {
       const allTables: CloudSyncTable[] = [
         'store_settings',
@@ -740,7 +884,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const tablesToFetch = targetTables && targetTables.length > 0 ? Array.from(new Set(targetTables)) : allTables;
       const shouldSync = (t: CloudSyncTable) => tablesToFetch.includes(t);
 
-      // Wait briefly if a parallel full sync is already running on explicit force call
+      // Avoid piling up concurrent background syncs
       if (syncInProgressRef.current && !options?.force) {
         return false;
       }
@@ -759,9 +903,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           supWaiters,
           supDrivers,
         ] = await Promise.all([
-          shouldSync('store_settings') ? syncStoreSettingsFromSupabase() : Promise.resolve(null),
+          shouldSync('store_settings') ? syncStoreSettingsLiteFromSupabase() : Promise.resolve(null),
           shouldSync('categories') ? syncCategoriesFromSupabase() : Promise.resolve(null),
-          shouldSync('products') ? syncProductsFromSupabase() : Promise.resolve(null),
+          shouldSync('products') ? syncProductsLiteFromSupabase() : Promise.resolve(null),
           shouldSync('tables') ? syncTablesFromSupabase() : Promise.resolve(null),
           shouldSync('comandas') ? syncComandasFromSupabase() : Promise.resolve(null),
           shouldSync('customers') ? syncCustomersFromSupabase() : Promise.resolve(null),
@@ -848,14 +992,60 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (supSettings && canApply('store_settings')) {
           const sanitized = sanitizeDemoSettings(supSettings);
           setSettings((prev) => {
-            if (JSON.stringify(prev) === JSON.stringify(sanitized)) return prev;
-            writeStorageSilent('fzp_settings', JSON.stringify(sanitized));
-            return sanitized;
+            const merged: StoreSettings = {
+              ...sanitized,
+              logoUrl: sanitized.logoUrl || imageCacheRef.current[STORE_LOGO_CACHE_KEY] || prev.logoUrl || '',
+            };
+            const comparablePrev = { ...prev, logoUrl: '' };
+            const comparableNext = { ...merged, logoUrl: '' };
+            if (JSON.stringify(comparablePrev) === JSON.stringify(comparableNext) && prev.logoUrl === merged.logoUrl) {
+              return prev;
+            }
+            writeStorageSilent('fzp_settings', serializeSettingsForStorage(merged));
+            return merged;
           });
         }
 
         applyListIfChanged(setCategories, 'fzp_categories', cleanCategories, 'categories');
-        applyListIfChanged(setProducts, 'fzp_products', cleanProducts, 'products');
+
+        if (cleanProducts !== null && canApply('products') && (cleanProducts.length > 0 || allowEmptyOverwrite)) {
+          const missingIds: string[] = [];
+          setProducts((prev) => {
+            const prevMap = new Map<string, Product>(prev.map((p) => [p.id, p]));
+            const hydrated = cleanProducts.map((p) => {
+              const cachedImg = p.image || imageCacheRef.current[p.id] || prevMap.get(p.id)?.image || '';
+              if (!cachedImg && !hydratedMediaIdsRef.current.has(p.id)) {
+                missingIds.push(p.id);
+              }
+              return cachedImg ? { ...p, image: cachedImg } : p;
+            });
+
+            // Fast equality check on lite metadata + whether any image changed
+            const prevLite = serializeProductsForStorage(prev);
+            const nextLite = serializeProductsForStorage(hydrated);
+            const sameImages =
+              prev.length === hydrated.length &&
+              hydrated.every((p, idx) => prev[idx]?.id === p.id && prev[idx]?.image === p.image);
+
+            if (prevLite === nextLite && sameImages) {
+              return prev;
+            }
+            writeStorageSilent('fzp_products', nextLite);
+            return hydrated;
+          });
+
+          if (options?.refreshMedia) {
+            hydrateMissingMediaFromCloud({
+              forceProductIds: cleanProducts.map((p) => p.id),
+              forceLogo: shouldSync('store_settings'),
+            }).catch(() => {});
+          } else if (missingIds.length > 0 || (!settingsRef.current.logoUrl && shouldSync('store_settings'))) {
+            hydrateMissingMediaFromCloud().catch(() => {});
+          }
+        } else if (options?.refreshMedia && shouldSync('store_settings')) {
+          hydrateMissingMediaFromCloud({ forceLogo: true }).catch(() => {});
+        }
+
         applyListIfChanged(setTables, 'fzp_tables', cleanTables, 'tables');
         applyListIfChanged(setComandas, 'fzp_comandas', cleanComandas, 'comandas');
         applyListIfChanged(setCustomers, 'fzp_customers', cleanCustomers, 'customers');
@@ -928,22 +1118,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         syncInProgressRef.current = false;
       }
     },
-    [isEntityMutationProtected]
+    [isEntityMutationProtected, hydrateMissingMediaFromCloud]
   );
 
   const syncNowFromSupabase = useCallback(
-    async (options?: { force?: boolean; tables?: CloudSyncTable[] }): Promise<boolean> => {
-      return syncTablesFromCloud(options?.tables, { isInitial: false, force: options?.force ?? true });
+    async (options?: { force?: boolean; tables?: CloudSyncTable[]; refreshMedia?: boolean }): Promise<boolean> => {
+      return syncTablesFromCloud(options?.tables, {
+        isInitial: false,
+        force: options?.force ?? true,
+        refreshMedia: options?.refreshMedia ?? (options?.force ?? true),
+      });
     },
     [syncTablesFromCloud]
   );
 
-  // Supabase Initial Sync (loads all remote admin-registered data if Supabase is configured)
+  // Supabase Initial Sync (loads lightweight tables first in ~0.7s, then streams missing images)
   useEffect(() => {
     let isMounted = true;
     async function loadFromSupabase() {
       try {
-        await syncTablesFromCloud(undefined, { isInitial: true });
+        const initialTables: CloudSyncTable[] | undefined =
+          viewModeRef.current === 'public'
+            ? ['store_settings', 'categories', 'products', 'tables']
+            : undefined;
+        await syncTablesFromCloud(initialTables, { isInitial: true });
         if (isMounted) {
           isBootstrapReadyRef.current = true;
         }
@@ -962,6 +1160,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isMounted = false;
     };
   }, [syncTablesFromCloud]);
+
+  // Whenever user logs in or opens public menu, hydrate media; when switching from public to admin, sync admin tables
+  useEffect(() => {
+    if (viewMode === 'admin' && isBootstrapReadyRef.current) {
+      syncTablesFromCloud(undefined, { isInitial: false }).catch(() => {});
+    }
+    if (currentUser || viewMode === 'public') {
+      hydrateMissingMediaFromCloud().catch(() => {});
+    }
+  }, [currentUser, viewMode, hydrateMissingMediaFromCloud, syncTablesFromCloud]);
 
   // Supabase Realtime + Focus/Visibility + Resilient Background Multi-Device Sync
   useEffect(() => {
@@ -985,12 +1193,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const watchedTables = viewMode === 'public' ? publicTables : allTables;
     const pendingRealtimeTables = new Set<CloudSyncTable>();
     let realtimeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastResumeSyncAt = 0;
 
     const flushRealtimeTables = () => {
       if (pendingRealtimeTables.size === 0) return;
       const batch = Array.from(pendingRealtimeTables);
       pendingRealtimeTables.clear();
-      syncTablesFromCloud(batch, { isInitial: false }).catch(() => {});
+      const mediaChanged = batch.includes('products') || batch.includes('store_settings');
+      syncTablesFromCloud(batch, { isInitial: false, refreshMedia: mediaChanged }).catch(() => {});
     };
 
     const unsubscribeRealtime = subscribeToSupabaseChanges(watchedTables, (changedTable) => {
@@ -1003,7 +1213,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const handleResumeSync = () => {
       if (!isBootstrapReadyRef.current) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      syncTablesFromCloud(viewMode === 'public' ? publicTables : allTables, { isInitial: false }).catch(() => {});
+      const now = Date.now();
+      if (now - lastResumeSyncAt < 4000) return;
+      lastResumeSyncAt = now;
+      syncTablesFromCloud(viewMode === 'public' ? publicTables : operationalTables, { isInitial: false }).catch(() => {});
     };
 
     window.addEventListener('focus', handleResumeSync);
@@ -1020,7 +1233,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (viewMode === 'public') {
         syncTablesFromCloud(publicTables, { isInitial: false }).catch(() => {});
       } else if (pollCount % 3 === 0) {
-        // Every 15s sync all 10 tables (products, categories, customers, users, waiters, drivers, orders, tables, comandas, settings)
+        // Every 15s sync all 10 tables lite (products, categories, customers, users, waiters, drivers, orders, tables, comandas, settings)
         syncTablesFromCloud(allTables, { isInitial: false }).catch(() => {});
       } else {
         // Every 5s sync fast-changing operational tables
@@ -1203,9 +1416,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       safeSetItem('fzp_last_backup_time', nowIso);
       setLastAutoBackup(nowIso);
 
-      // Save key entities to ensure standard state is preserved
-      safeSetItem('fzp_settings', JSON.stringify(settings));
-      safeSetItem('fzp_products', JSON.stringify(products));
+      // Save key entities cleanly without blocking main thread on 20MB base64 media
+      const liteSettings = JSON.parse(serializeSettingsForStorage(settings));
+      const liteProducts = JSON.parse(serializeProductsForStorage(products));
+      safeSetItem('fzp_settings', JSON.stringify(liteSettings));
+      safeSetItem('fzp_products', JSON.stringify(liteProducts));
       safeSetItem('fzp_categories', JSON.stringify(categories));
       safeSetItem('fzp_customers', JSON.stringify(customers));
       safeSetItem('fzp_orders', JSON.stringify(orders));
@@ -1215,8 +1430,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const backupPayload = {
         version: '1.0.0',
         backupTimestamp: nowIso,
-        settings,
-        products,
+        settings: liteSettings,
+        products: liteProducts,
         categories,
         customers,
         orders,
@@ -1226,7 +1441,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         waiters,
         drivers,
       };
-      // Try writing full backup snapshot if quota allows
+      // Try writing compact backup snapshot
       safeSetItem('fzp_auto_backup', JSON.stringify(backupPayload));
       return true;
     } catch (err) {
@@ -1382,7 +1597,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         document.title = `${newSettings.name} - PDV & Cardápio Digital`;
       }
       updated = next;
-      safeSetItem('fzp_settings', JSON.stringify(next));
+      if (newSettings.logoUrl !== undefined) {
+        imageCacheRef.current[STORE_LOGO_CACHE_KEY] = newSettings.logoUrl;
+        hydratedMediaIdsRef.current.add(STORE_LOGO_CACHE_KEY);
+        saveCachedImagesBatch({ [STORE_LOGO_CACHE_KEY]: newSettings.logoUrl }).catch(() => {});
+      }
+      safeSetItem('fzp_settings', serializeSettingsForStorage(next));
       return next;
     });
 
@@ -1397,9 +1617,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...productData,
       id: `prod-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     };
+    if (newProduct.image) {
+      imageCacheRef.current[newProduct.id] = newProduct.image;
+      hydratedMediaIdsRef.current.add(newProduct.id);
+      saveCachedImagesBatch({ [newProduct.id]: newProduct.image }).catch(() => {});
+    }
     setProducts((prev) => {
       const next = [newProduct, ...prev];
-      safeSetItem('fzp_products', JSON.stringify(next));
+      safeSetItem('fzp_products', serializeProductsForStorage(next));
       return next;
     });
     persistEntityMutation('products', () => upsertProductToSupabase(newProduct));
@@ -1415,23 +1640,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return p;
       });
-      safeSetItem('fzp_products', JSON.stringify(next));
+      safeSetItem('fzp_products', serializeProductsForStorage(next));
       return next;
     });
 
     if (updatedProduct) {
-      const toSave = updatedProduct;
+      const toSave: Product = updatedProduct;
+      if (productData.image !== undefined) {
+        imageCacheRef.current[toSave.id] = toSave.image || '';
+        hydratedMediaIdsRef.current.add(toSave.id);
+        saveCachedImagesBatch({ [toSave.id]: toSave.image || '' }).catch(() => {});
+      }
       persistEntityMutation('products', () => upsertProductToSupabase(toSave));
     }
   };
 
   const deleteProduct = (id: string) => {
     let deletedName = '';
+    delete imageCacheRef.current[id];
+    deleteCachedImage(id).catch(() => {});
     setProducts((prev) => {
       const target = prev.find((p) => p.id === id);
       if (target) deletedName = target.name;
       const next = prev.filter((p) => p.id !== id);
-      safeSetItem('fzp_products', JSON.stringify(next));
+      safeSetItem('fzp_products', serializeProductsForStorage(next));
       return next;
     });
     persistEntityMutation('products', () => deleteProductFromSupabase(id));
@@ -1454,7 +1686,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return p;
       });
-      safeSetItem('fzp_products', JSON.stringify(next));
+      safeSetItem('fzp_products', serializeProductsForStorage(next));
       return next;
     });
 

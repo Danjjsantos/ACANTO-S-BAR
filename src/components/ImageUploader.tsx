@@ -19,6 +19,41 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
   const [errorMessage, setErrorMessage] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const compressImageDataUrl = (dataUrl: string, mimeType: string): Promise<string> => {
+    return new Promise((resolve) => {
+      try {
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 800;
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            const ratio = Math.min(maxDim / width, maxDim / height);
+            width = Math.round(width * ratio);
+            height = Math.round(height * ratio);
+          }
+
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(dataUrl);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, width, height);
+
+          const outType = mimeType === 'image/png' ? 'image/webp' : 'image/jpeg';
+          const compressed = canvas.toDataURL(outType, 0.78);
+          resolve(compressed && compressed.length < dataUrl.length ? compressed : dataUrl);
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      } catch {
+        resolve(dataUrl);
+      }
+    });
+  };
+
   const handleFileSelect = (file: File) => {
     if (!file) return;
 
@@ -27,7 +62,7 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
       return;
     }
 
-    // Limit size check (10MB for base64 storage safety)
+    // Limit size check (10MB raw selection)
     if (file.size > 10 * 1024 * 1024) {
       setErrorMessage('A imagem selecionada é maior que 10MB. Tente uma menor.');
       return;
@@ -35,10 +70,15 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
 
     setErrorMessage('');
     const reader = new FileReader();
-    reader.onload = (e) => {
+    reader.onload = async (e) => {
       const result = e.target?.result as string;
       if (result) {
-        onChange(result);
+        if (file.size > 60 * 1024) {
+          const optimized = await compressImageDataUrl(result, file.type);
+          onChange(optimized);
+        } else {
+          onChange(result);
+        }
       }
     };
     reader.readAsDataURL(file);

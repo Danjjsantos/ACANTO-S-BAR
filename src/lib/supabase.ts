@@ -63,6 +63,9 @@ export function saveSupabaseConfig(url: string, anonKey: string): void {
  * 2. If direct fetch fails (Adblocker, CORS, Brave Shields, or browser sandbox restrictions),
  *    automatically forwards the request to the backend server proxy (/api/supabase/proxy).
  */
+let preferProxyFallback = false;
+const DIRECT_FETCH_TIMEOUT_MS = 4000;
+
 async function resilientSupabaseFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   let urlStr = '';
   let method = 'GET';
@@ -129,68 +132,85 @@ async function resilientSupabaseFetch(input: RequestInfo | URL, init?: RequestIn
     }
   }
 
-  try {
-    const res = await fetch(input, init);
-    return res;
-  } catch (_directErr: any) {
-    // If direct browser fetch threw "TypeError: Failed to fetch", try via server proxy
+  if (!preferProxyFallback) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), DIRECT_FETCH_TIMEOUT_MS) : null;
     try {
-      const proxyRes = await fetch('/api/supabase/proxy', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          targetUrl: urlStr,
-          method,
-          headers: headersObj,
-          body: bodyData,
-        }),
-      });
-
-      const responseText = await proxyRes.text();
-      let proxyPayload: any = null;
-
-      try {
-        proxyPayload = JSON.parse(responseText);
-      } catch {
-        // If response is HTML or unparseable, return a standard JSON error response
-        return new Response(JSON.stringify({ message: 'Conexão com Supabase indisponível no momento' }), {
-          status: 503,
-          statusText: 'Service Unavailable',
-          headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        });
+      let signal = init?.signal;
+      if (controller) {
+        if (init?.signal) {
+          init.signal.addEventListener('abort', () => controller.abort(), { once: true });
+        }
+        signal = controller.signal;
       }
-
-      const payloadData = typeof proxyPayload?.data === 'string' 
-        ? proxyPayload.data 
-        : JSON.stringify(proxyPayload?.data ?? {});
-
-      const responseHeaders = new Headers();
-      if (proxyPayload?.headers && typeof proxyPayload.headers === 'object') {
-        Object.entries(proxyPayload.headers).forEach(([k, v]) => {
-          if (typeof v === 'string') {
-            responseHeaders.set(k, v);
-          }
-        });
+      const res = await fetch(input, { ...init, signal });
+      if (timeoutId) clearTimeout(timeoutId);
+      return res;
+    } catch (_directErr: any) {
+      if (timeoutId) clearTimeout(timeoutId);
+      // Remember that direct browser fetch is blocked/unreachable in this environment
+      if (!init?.signal?.aborted) {
+        preferProxyFallback = true;
       }
-      if (!responseHeaders.has('content-type')) {
-        responseHeaders.set('content-type', 'application/json; charset=utf-8');
-      }
+    }
+  }
 
-      return new Response(payloadData, {
-        status: proxyPayload?.status || 200,
-        statusText: proxyPayload?.statusText || 'OK',
-        headers: responseHeaders,
-      });
-    } catch (_proxyErr) {
-      // Return a graceful non-crashing Response object for supabase-js
-      return new Response(JSON.stringify({ message: 'Erro de comunicação de rede' }), {
+  // Forward the request via backend server proxy (/api/supabase/proxy)
+  try {
+    const proxyRes = await fetch('/api/supabase/proxy', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        targetUrl: urlStr,
+        method,
+        headers: headersObj,
+        body: bodyData,
+      }),
+    });
+
+    const responseText = await proxyRes.text();
+    let proxyPayload: any = null;
+
+    try {
+      proxyPayload = JSON.parse(responseText);
+    } catch {
+      return new Response(JSON.stringify({ message: 'Conexão com Supabase indisponível no momento' }), {
         status: 503,
-        statusText: 'Network Error',
+        statusText: 'Service Unavailable',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
       });
     }
+
+    const payloadData =
+      typeof proxyPayload?.data === 'string'
+        ? proxyPayload.data
+        : JSON.stringify(proxyPayload?.data ?? {});
+
+    const responseHeaders = new Headers();
+    if (proxyPayload?.headers && typeof proxyPayload.headers === 'object') {
+      Object.entries(proxyPayload.headers).forEach(([k, v]) => {
+        if (typeof v === 'string') {
+          responseHeaders.set(k, v);
+        }
+      });
+    }
+    if (!responseHeaders.has('content-type')) {
+      responseHeaders.set('content-type', 'application/json; charset=utf-8');
+    }
+
+    return new Response(payloadData, {
+      status: proxyPayload?.status || 200,
+      statusText: proxyPayload?.statusText || 'OK',
+      headers: responseHeaders,
+    });
+  } catch (_proxyErr) {
+    return new Response(JSON.stringify({ message: 'Erro de comunicação de rede' }), {
+      status: 503,
+      statusText: 'Network Error',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    });
   }
 }
 

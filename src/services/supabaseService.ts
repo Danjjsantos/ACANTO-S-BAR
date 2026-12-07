@@ -232,6 +232,68 @@ export async function syncProductsFromSupabase(): Promise<Product[] | null> {
   }
 }
 
+export async function syncProductsLiteFromSupabase(): Promise<Product[] | null> {
+  const supabase = getSupabase();
+  if (!supabase) return null;
+
+  try {
+    const { data, error } = await supabase
+      .from('products')
+      .select('id,name,description,price,category_id,available,code,extra_group_ids,custom_extras,removable_items')
+      .order('name');
+
+    if (error) {
+      // Fallback to full select if any column differs on older schemas
+      if (error.code === 'PGRST204' || error.code === '42703') {
+        return syncProductsFromSupabase();
+      }
+      console.warn('[Supabase Sync Error - Products Lite]:', error.message);
+      return null;
+    }
+    if (!data) return [];
+
+    return data.map((item: any) => ({
+      id: String(item.id),
+      name: item.name || '',
+      description: item.description || '',
+      price: Number(item.price) || 0,
+      categoryId: String(item.category_id || item.categoryId || ''),
+      image: '',
+      available: item.available !== false,
+      code: item.code || undefined,
+      extraGroupIds: safeParse(item.extra_group_ids, []),
+      customExtras: safeParse(item.custom_extras, []),
+      removableItems: safeParse(item.removable_items, []),
+    }));
+  } catch {
+    return null;
+  }
+}
+
+export async function syncProductImagesByIdsFromSupabase(ids: string[]): Promise<Record<string, string> | null> {
+  const supabase = getSupabase();
+  if (!supabase || ids.length === 0) return {};
+
+  try {
+    const { data, error } = await supabase
+      .from('products')
+      .select('id,image')
+      .in('id', ids);
+
+    if (error || !data) return null;
+
+    const map: Record<string, string> = {};
+    data.forEach((item: any) => {
+      if (item?.id) {
+        map[String(item.id)] = item.image || '';
+      }
+    });
+    return map;
+  } catch {
+    return null;
+  }
+}
+
 export async function upsertProductToSupabase(product: Product): Promise<boolean> {
   if (isDemoProduct(product)) return false;
   const supabase = getSupabase();
@@ -837,6 +899,138 @@ export async function deleteUserFromSupabase(id: string): Promise<boolean> {
 // ==========================================
 // STORE SETTINGS
 // ==========================================
+const STORE_SETTINGS_LITE_COLUMNS = [
+  'id',
+  'name',
+  'slogan',
+  'phone',
+  'whatsapp_phone',
+  'address',
+  'cnpj',
+  'pix_key',
+  'pix_name',
+  'pix_city',
+  'delivery_fee_default',
+  'is_open',
+  'is_store_active',
+  'allow_orders_when_closed',
+  'store_timezone',
+  'weekly_schedule',
+  'operating_hours',
+  'auto_send_whatsapp',
+  'enable_whatsapp_bot',
+  'welcome_whatsapp_msg',
+  'order_confirmed_msg',
+  'order_dispatched_msg',
+  'order_ready_msg',
+  'pix_request_msg',
+  'thermal_paper_width',
+  'printer_name',
+  'printer_model',
+  'printer_location',
+  'printer_interface',
+  'printer_ip_address',
+  'printer_cut_paper',
+  'printer_beep_alert',
+  'auto_print_online_orders',
+  'auto_print_pdv_orders',
+  'auto_print_table_bills',
+  'auto_print_silent_mode',
+  'menu_slug',
+  'custom_domain',
+].join(',');
+
+function mapStoreSettingsRow(data: any, includeLogoFallback = true): StoreSettings {
+  return {
+    name: data.name || '',
+    slogan: data.slogan || '',
+    phone: data.phone || '',
+    whatsappPhone: data.whatsapp_phone || undefined,
+    address: data.address || '',
+    cnpj: data.cnpj || '',
+    pixKey: data.pix_key || '',
+    pixName: data.pix_name || undefined,
+    pixCity: data.pix_city || undefined,
+    deliveryFeeDefault: Number(data.delivery_fee_default) || 0,
+    isOpen: data.is_open !== false,
+    isStoreActive: data.is_store_active !== false,
+    allowOrdersWhenClosed: Boolean(data.allow_orders_when_closed),
+    storeTimezone: data.store_timezone || 'America/Sao_Paulo',
+    weeklySchedule: safeParse(data.weekly_schedule, undefined),
+    operatingHours: data.operating_hours || '',
+    logoUrl: includeLogoFallback ? (data.logo_url || '') : '',
+    autoSendWhatsApp: data.auto_send_whatsapp !== false,
+    enableWhatsAppBot: Boolean(data.enable_whatsapp_bot),
+    welcomeWhatsAppMsg: data.welcome_whatsapp_msg || '',
+    orderConfirmedMsg: data.order_confirmed_msg || undefined,
+    orderDispatchedMsg: data.order_dispatched_msg || undefined,
+    orderReadyMsg: data.order_ready_msg || undefined,
+    pixRequestMsg: data.pix_request_msg || undefined,
+    thermalPaperWidth: data.thermal_paper_width || '80mm',
+    printerName: data.printer_name || 'Impressora POS-80 (Térmica)',
+    printerModel: data.printer_model || 'POS-80 (Térmica 80mm - Padrão)',
+    printerLocation: data.printer_location || 'Balcão de Atendimento',
+    printerInterface: data.printer_interface || 'padrao_sistema',
+    printerIpAddress: data.printer_ip_address || undefined,
+    printerCutPaper: data.printer_cut_paper !== undefined ? Boolean(data.printer_cut_paper) : true,
+    printerBeepAlert: data.printer_beep_alert !== undefined ? Boolean(data.printer_beep_alert) : true,
+    autoPrintOnlineOrders: data.auto_print_online_orders !== undefined ? Boolean(data.auto_print_online_orders) : true,
+    autoPrintPdvOrders: data.auto_print_pdv_orders !== undefined ? Boolean(data.auto_print_pdv_orders) : true,
+    autoPrintTableBills: data.auto_print_table_bills !== undefined ? Boolean(data.auto_print_table_bills) : true,
+    autoPrintSilentMode: data.auto_print_silent_mode !== undefined ? Boolean(data.auto_print_silent_mode) : false,
+    menuSlug: data.menu_slug || undefined,
+    customDomain: data.custom_domain || undefined,
+  };
+}
+
+export async function syncStoreSettingsLiteFromSupabase(): Promise<StoreSettings | null> {
+  const supabase = getSupabase();
+  if (!supabase) return null;
+
+  try {
+    const { data, error } = await supabase
+      .from('store_settings')
+      .select(STORE_SETTINGS_LITE_COLUMNS)
+      .eq('id', 'default')
+      .single();
+
+    if (error) {
+      if (error.code === 'PGRST204' || error.code === '42703') {
+        return syncStoreSettingsFromSupabase();
+      }
+      return null;
+    }
+    if (!data) return null;
+    if (!(data as any).name) {
+      return syncStoreSettingsFromSupabase();
+    }
+    return mapStoreSettingsRow(data, false);
+  } catch {
+    return null;
+  }
+}
+
+export async function syncStoreLogoFromSupabase(): Promise<string | null> {
+  const supabase = getSupabase();
+  if (!supabase) return null;
+
+  try {
+    const { data, error } = await supabase
+      .from('store_settings')
+      .select('logo_url')
+      .eq('id', 'default')
+      .single();
+
+    if (error || !data) return null;
+    if (typeof (data as any).logo_url === 'string') {
+      return (data as any).logo_url;
+    }
+    return '';
+  } catch {
+    return null;
+  }
+}
+
 export async function syncStoreSettingsFromSupabase(): Promise<StoreSettings | null> {
   const supabase = getSupabase();
   if (!supabase) return null;
@@ -849,46 +1043,7 @@ export async function syncStoreSettingsFromSupabase(): Promise<StoreSettings | n
       return safeParse<StoreSettings>(data.data, null as any);
     }
 
-    return {
-      name: data.name || '',
-      slogan: data.slogan || '',
-      phone: data.phone || '',
-      whatsappPhone: data.whatsapp_phone || undefined,
-      address: data.address || '',
-      cnpj: data.cnpj || '',
-      pixKey: data.pix_key || '',
-      pixName: data.pix_name || undefined,
-      pixCity: data.pix_city || undefined,
-      deliveryFeeDefault: Number(data.delivery_fee_default) || 0,
-      isOpen: data.is_open !== false,
-      isStoreActive: data.is_store_active !== false,
-      allowOrdersWhenClosed: Boolean(data.allow_orders_when_closed),
-      storeTimezone: data.store_timezone || 'America/Sao_Paulo',
-      weeklySchedule: safeParse(data.weekly_schedule, undefined),
-      operatingHours: data.operating_hours || '',
-      logoUrl: data.logo_url || '',
-      autoSendWhatsApp: data.auto_send_whatsapp !== false,
-      enableWhatsAppBot: Boolean(data.enable_whatsapp_bot),
-      welcomeWhatsAppMsg: data.welcome_whatsapp_msg || '',
-      orderConfirmedMsg: data.order_confirmed_msg || undefined,
-      orderDispatchedMsg: data.order_dispatched_msg || undefined,
-      orderReadyMsg: data.order_ready_msg || undefined,
-      pixRequestMsg: data.pix_request_msg || undefined,
-      thermalPaperWidth: data.thermal_paper_width || '80mm',
-      printerName: data.printer_name || (data.data as any)?.printerName || 'Impressora POS-80 (Térmica)',
-      printerModel: data.printer_model || (data.data as any)?.printerModel || 'POS-80 (Térmica 80mm - Padrão)',
-      printerLocation: data.printer_location || (data.data as any)?.printerLocation || 'Balcão de Atendimento',
-      printerInterface: data.printer_interface || (data.data as any)?.printerInterface || 'padrao_sistema',
-      printerIpAddress: data.printer_ip_address || (data.data as any)?.printerIpAddress || undefined,
-      printerCutPaper: data.printer_cut_paper !== undefined ? Boolean(data.printer_cut_paper) : ((data.data as any)?.printerCutPaper ?? true),
-      printerBeepAlert: data.printer_beep_alert !== undefined ? Boolean(data.printer_beep_alert) : ((data.data as any)?.printerBeepAlert ?? true),
-      autoPrintOnlineOrders: data.auto_print_online_orders !== undefined ? Boolean(data.auto_print_online_orders) : ((data.data as any)?.autoPrintOnlineOrders ?? true),
-      autoPrintPdvOrders: data.auto_print_pdv_orders !== undefined ? Boolean(data.auto_print_pdv_orders) : ((data.data as any)?.autoPrintPdvOrders ?? true),
-      autoPrintTableBills: data.auto_print_table_bills !== undefined ? Boolean(data.auto_print_table_bills) : ((data.data as any)?.autoPrintTableBills ?? true),
-      autoPrintSilentMode: data.auto_print_silent_mode !== undefined ? Boolean(data.auto_print_silent_mode) : ((data.data as any)?.autoPrintSilentMode ?? false),
-      menuSlug: data.menu_slug || undefined,
-      customDomain: data.custom_domain || undefined,
-    };
+    return mapStoreSettingsRow(data, true);
   } catch {
     return null;
   }

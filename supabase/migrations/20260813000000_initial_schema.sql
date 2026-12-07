@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS public.orders (
     total NUMERIC(10,2) NOT NULL DEFAULT 0.00,
     payment_method TEXT NOT NULL,
     payment_status TEXT NOT NULL DEFAULT 'pago',
+    paid_amount NUMERIC(10,2) DEFAULT 0.00,
+    remaining_amount NUMERIC(10,2) DEFAULT 0.00,
+    partial_payments JSONB DEFAULT '[]'::jsonb,
     notes TEXT,
     waiter_name TEXT,
     delivery_driver_name TEXT,
@@ -86,6 +89,8 @@ CREATE TABLE IF NOT EXISTS public.comandas (
     status TEXT NOT NULL DEFAULT 'aberta',
     items JSONB DEFAULT '[]'::jsonb,
     total NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    paid_amount NUMERIC(10,2) DEFAULT 0.00,
+    partial_payments JSONB DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -138,6 +143,17 @@ CREATE TABLE IF NOT EXISTS public.store_settings (
     order_ready_msg TEXT,
     pix_request_msg TEXT,
     thermal_paper_width TEXT DEFAULT '80mm',
+    printer_name TEXT,
+    printer_model TEXT,
+    printer_location TEXT,
+    printer_interface TEXT DEFAULT 'padrao_sistema',
+    printer_ip_address TEXT,
+    printer_cut_paper BOOLEAN DEFAULT TRUE,
+    printer_beep_alert BOOLEAN DEFAULT TRUE,
+    auto_print_online_orders BOOLEAN DEFAULT TRUE,
+    auto_print_pdv_orders BOOLEAN DEFAULT TRUE,
+    auto_print_table_bills BOOLEAN DEFAULT TRUE,
+    auto_print_silent_mode BOOLEAN DEFAULT FALSE,
     menu_slug TEXT,
     custom_domain TEXT,
     updated_at TIMESTAMPTZ DEFAULT NOW()
@@ -201,4 +217,42 @@ BEGIN
 
     DROP POLICY IF EXISTS "Public Full Access AppUsers" ON public.app_users;
     CREATE POLICY "Public Full Access AppUsers" ON public.app_users FOR ALL USING (true) WITH CHECK (true);
+END $$;
+
+-- Garantir colunas adicionais em bases já existentes e habilitar Supabase Realtime
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS paid_amount NUMERIC(10,2) DEFAULT 0.00;
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS remaining_amount NUMERIC(10,2) DEFAULT 0.00;
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS partial_payments JSONB DEFAULT '[]'::jsonb;
+
+ALTER TABLE public.comandas ADD COLUMN IF NOT EXISTS paid_amount NUMERIC(10,2) DEFAULT 0.00;
+ALTER TABLE public.comandas ADD COLUMN IF NOT EXISTS partial_payments JSONB DEFAULT '[]'::jsonb;
+
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_name TEXT;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_model TEXT;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_location TEXT;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_interface TEXT DEFAULT 'padrao_sistema';
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_ip_address TEXT;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_cut_paper BOOLEAN DEFAULT TRUE;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_beep_alert BOOLEAN DEFAULT TRUE;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS auto_print_online_orders BOOLEAN DEFAULT TRUE;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS auto_print_pdv_orders BOOLEAN DEFAULT TRUE;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS auto_print_table_bills BOOLEAN DEFAULT TRUE;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS auto_print_silent_mode BOOLEAN DEFAULT FALSE;
+
+DO $$
+DECLARE
+    tbl TEXT;
+BEGIN
+    FOREACH tbl IN ARRAY ARRAY[
+        'categories', 'products', 'customers', 'orders',
+        'tables', 'comandas', 'waiters', 'drivers',
+        'store_settings', 'app_users'
+    ]
+    LOOP
+        BEGIN
+            EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', tbl);
+        EXCEPTION WHEN duplicate_object OR undefined_object THEN
+            NULL;
+        END;
+    END LOOP;
 END $$;

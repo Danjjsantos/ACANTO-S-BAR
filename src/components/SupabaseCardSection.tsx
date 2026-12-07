@@ -8,6 +8,7 @@ import {
   Copy,
   ExternalLink,
   UploadCloud,
+  DownloadCloud,
   Check,
   Zap,
   Key,
@@ -49,6 +50,7 @@ export const SupabaseCardSection: React.FC = () => {
     users,
     currentUser,
     addToast,
+    syncNowFromSupabase,
   } = useApp();
 
   const isAdmin = currentUser?.role === 'admin';
@@ -64,6 +66,7 @@ export const SupabaseCardSection: React.FC = () => {
   } | null>(null);
 
   const [exporting, setExporting] = useState(false);
+  const [pulling, setPulling] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
   const [showSqlGuide, setShowSqlGuide] = useState(false);
 
@@ -82,6 +85,7 @@ export const SupabaseCardSection: React.FC = () => {
       type: 'success',
     });
     handleTestConnection();
+    syncNowFromSupabase({ force: true }).catch(() => {});
   };
 
   const handleTestConnection = async () => {
@@ -169,6 +173,28 @@ export const SupabaseCardSection: React.FC = () => {
       });
     } finally {
       setExporting(false);
+    }
+  };
+
+  const handlePullFromCloud = async () => {
+    setPulling(true);
+    try {
+      const ok = await syncNowFromSupabase({ force: true });
+      if (ok) {
+        addToast({
+          title: 'Dados Atualizados da Nuvem',
+          message: 'Todos os dados salvos no Supabase foram baixados para este navegador/dispositivo.',
+          type: 'success',
+        });
+      } else {
+        addToast({
+          title: 'Aviso ao Baixar Dados',
+          message: 'Verifique a conexão e se as tabelas do Supabase já foram criadas.',
+          type: 'warning',
+        });
+      }
+    } finally {
+      setPulling(false);
     }
   };
 
@@ -372,6 +398,45 @@ BEGIN
 
     DROP POLICY IF EXISTS "Public Full Access AppUsers" ON public.app_users;
     CREATE POLICY "Public Full Access AppUsers" ON public.app_users FOR ALL USING (true) WITH CHECK (true);
+END $$;
+
+-- Atualização segura de colunas adicionais em bancos existentes
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS paid_amount NUMERIC(10,2) DEFAULT 0.00;
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS remaining_amount NUMERIC(10,2) DEFAULT 0.00;
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS partial_payments JSONB DEFAULT '[]'::jsonb;
+
+ALTER TABLE public.comandas ADD COLUMN IF NOT EXISTS paid_amount NUMERIC(10,2) DEFAULT 0.00;
+ALTER TABLE public.comandas ADD COLUMN IF NOT EXISTS partial_payments JSONB DEFAULT '[]'::jsonb;
+
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_name TEXT;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_model TEXT;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_location TEXT;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_interface TEXT DEFAULT 'padrao_sistema';
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_ip_address TEXT;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_cut_paper BOOLEAN DEFAULT TRUE;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS printer_beep_alert BOOLEAN DEFAULT TRUE;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS auto_print_online_orders BOOLEAN DEFAULT TRUE;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS auto_print_pdv_orders BOOLEAN DEFAULT TRUE;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS auto_print_table_bills BOOLEAN DEFAULT TRUE;
+ALTER TABLE public.store_settings ADD COLUMN IF NOT EXISTS auto_print_silent_mode BOOLEAN DEFAULT FALSE;
+
+-- Habilitar Realtime na nuvem entre diferentes navegadores e dispositivos
+DO $$
+DECLARE
+    tbl TEXT;
+BEGIN
+    FOREACH tbl IN ARRAY ARRAY[
+        'categories', 'products', 'customers', 'orders',
+        'tables', 'comandas', 'waiters', 'drivers',
+        'store_settings', 'app_users'
+    ]
+    LOOP
+        BEGIN
+            EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', tbl);
+        EXCEPTION WHEN duplicate_object OR undefined_object THEN
+            NULL;
+        END;
+    END LOOP;
 END $$;`;
 
   const handleCopySql = () => {
@@ -409,7 +474,7 @@ END $$;`;
               )}
             </h3>
             <p className="text-[11px] text-emerald-200/80 font-medium">
-              Sincronização exclusiva dos dados cadastrados pelo administrador (sem dados de demonstração).
+              Sincronização automática na nuvem entre diferentes navegadores e dispositivos (apenas dados cadastrados pelo administrador).
             </p>
           </div>
         </div>
@@ -428,9 +493,20 @@ END $$;`;
 
           <button
             type="button"
+            onClick={handlePullFromCloud}
+            disabled={pulling}
+            title="Baixar imediatamente todos os registros salvos no Supabase para este dispositivo"
+            className="px-3 py-1.5 bg-sky-600/80 hover:bg-sky-500 text-white rounded-xl text-xs font-extrabold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-sm"
+          >
+            <DownloadCloud className={`w-3.5 h-3.5 ${pulling ? 'animate-bounce' : ''}`} />
+            <span>{pulling ? 'Baixando...' : 'Baixar da Nuvem'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleExportAll}
             disabled={exporting || !isAdmin}
-            title={!isAdmin ? 'Somente administradores podem sincronizar dados com o banco' : 'Enviar apenas os dados cadastrados pelo administrador'}
+            title={!isAdmin ? 'Somente administradores podem enviar dados para o banco' : 'Enviar apenas os dados cadastrados pelo administrador'}
             className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-extrabold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-sm"
           >
             <UploadCloud className={`w-3.5 h-3.5 ${exporting ? 'animate-bounce' : ''}`} />

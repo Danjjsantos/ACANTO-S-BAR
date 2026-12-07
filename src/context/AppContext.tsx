@@ -31,6 +31,8 @@ import {
   syncStoreSettingsFromSupabase,
   purgeLegacyDemoRecordsFromSupabase,
   exportAllDataToSupabase,
+  subscribeToSupabaseChanges,
+  CloudSyncTable,
 } from '../services/supabaseService';
 import {
   filterNonDemoCategories,
@@ -159,7 +161,7 @@ interface AppContextType {
   isSyncingInitialData: boolean;
   loginUser: (identifier: string, pinInput?: string) => { success: boolean; message?: string };
   logoutUser: () => void;
-  addUser: (user: Omit<AppUser, 'id'>, autoLogin?: boolean) => void;
+  addUser: (user: Omit<AppUser, 'id'>) => void;
   updateUser: (id: string, user: Partial<AppUser>) => void;
   deleteUser: (id: string) => void;
 
@@ -260,6 +262,7 @@ interface AppContextType {
   exportDatabaseJSON: () => void;
   importDatabaseJSON: (jsonString: string) => boolean;
   performManualBackup: () => void;
+  syncNowFromSupabase: (options?: { force?: boolean; tables?: CloudSyncTable[] }) => Promise<boolean>;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -447,6 +450,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Persistent States
   const [users, setUsers] = useState<AppUser[]>(() => loadFromStorage('fzp_users', INITIAL_USERS));
+  const usersRef = React.useRef<AppUser[]>(users);
+  useEffect(() => {
+    usersRef.current = users;
+  }, [users]);
 
   const [currentUser, setCurrentUser] = useState<AppUser | null>(() => {
     try {
@@ -672,10 +679,73 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  // Supabase Initial Sync (loads remote admin-registered data if Supabase is configured)
-  useEffect(() => {
-    let isMounted = true;
-    async function loadFromSupabase() {
+  // Mutation lock & timestamps per cloud table so background pulls never clobber in-flight local edits
+  const pendingWritesRef = React.useRef<Record<string, number>>({});
+  const lastLocalMutationAtRef = React.useRef<Record<string, number>>({});
+  const currentUserRef = React.useRef<AppUser | null>(currentUser);
+  currentUserRef.current = currentUser;
+  const viewModeRef = React.useRef<'admin' | 'public'>(viewMode);
+  viewModeRef.current = viewMode;
+  const settingsRef = React.useRef<StoreSettings>(settings);
+  settingsRef.current = settings;
+
+  const isEntityMutationProtected = useCallback((table: CloudSyncTable): boolean => {
+    const pending = pendingWritesRef.current[table] || 0;
+    const lastAt = lastLocalMutationAtRef.current[table] || 0;
+    return pending > 0 || Date.now() - lastAt < 3500;
+  }, []);
+
+  const persistEntityMutation = useCallback(async (table: CloudSyncTable, task: () => Promise<boolean>) => {
+    pendingWritesRef.current[table] = (pendingWritesRef.current[table] || 0) + 1;
+    lastLocalMutationAtRef.current[table] = Date.now();
+    try {
+      let ok = await task();
+      if (!ok) {
+        await new Promise((r) => setTimeout(r, 1200));
+        ok = await task();
+      }
+      if (ok) {
+        try {
+          localStorage.setItem('fzp_cloud_synced_once', 'true');
+        } catch {}
+      }
+      return ok;
+    } catch {
+      return false;
+    } finally {
+      pendingWritesRef.current[table] = Math.max(0, (pendingWritesRef.current[table] || 1) - 1);
+      lastLocalMutationAtRef.current[table] = Date.now();
+    }
+  }, []);
+
+  // Unified Cloud Pull Engine (Synchronizes any or all Supabase tables across browsers & devices)
+  const syncInProgressRef = React.useRef<boolean>(false);
+  const syncTablesFromCloud = useCallback(
+    async (
+      targetTables?: CloudSyncTable[],
+      options?: { isInitial?: boolean; force?: boolean }
+    ): Promise<boolean> => {
+      const allTables: CloudSyncTable[] = [
+        'store_settings',
+        'categories',
+        'products',
+        'tables',
+        'comandas',
+        'customers',
+        'orders',
+        'app_users',
+        'waiters',
+        'drivers',
+      ];
+      const tablesToFetch = targetTables && targetTables.length > 0 ? Array.from(new Set(targetTables)) : allTables;
+      const shouldSync = (t: CloudSyncTable) => tablesToFetch.includes(t);
+
+      // Wait briefly if a parallel full sync is already running on explicit force call
+      if (syncInProgressRef.current && !options?.force) {
+        return false;
+      }
+
+      syncInProgressRef.current = true;
       try {
         const [
           supSettings,
@@ -689,19 +759,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           supWaiters,
           supDrivers,
         ] = await Promise.all([
-          syncStoreSettingsFromSupabase(),
-          syncCategoriesFromSupabase(),
-          syncProductsFromSupabase(),
-          syncTablesFromSupabase(),
-          syncComandasFromSupabase(),
-          syncCustomersFromSupabase(),
-          syncOrdersFromSupabase(),
-          syncUsersFromSupabase(),
-          syncWaitersFromSupabase(),
-          syncDriversFromSupabase(),
+          shouldSync('store_settings') ? syncStoreSettingsFromSupabase() : Promise.resolve(null),
+          shouldSync('categories') ? syncCategoriesFromSupabase() : Promise.resolve(null),
+          shouldSync('products') ? syncProductsFromSupabase() : Promise.resolve(null),
+          shouldSync('tables') ? syncTablesFromSupabase() : Promise.resolve(null),
+          shouldSync('comandas') ? syncComandasFromSupabase() : Promise.resolve(null),
+          shouldSync('customers') ? syncCustomersFromSupabase() : Promise.resolve(null),
+          shouldSync('orders') ? syncOrdersFromSupabase() : Promise.resolve(null),
+          shouldSync('app_users') ? syncUsersFromSupabase() : Promise.resolve(null),
+          shouldSync('waiters') ? syncWaitersFromSupabase() : Promise.resolve(null),
+          shouldSync('drivers') ? syncDriversFromSupabase() : Promise.resolve(null),
         ]);
-
-        if (!isMounted) return;
 
         // Filter out any legacy system demo rows that might still exist in Supabase
         const cleanCategories = supCategories ? filterNonDemoCategories(supCategories) : null;
@@ -730,17 +798,92 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           purgeLegacyDemoRecordsFromSupabase().catch(() => {});
         }
 
-        if (supSettings) setSettings(sanitizeDemoSettings(supSettings));
-        if (cleanCategories && cleanCategories.length > 0) setCategories(cleanCategories);
-        if (cleanProducts && cleanProducts.length > 0) setProducts(cleanProducts);
-        if (cleanTables && cleanTables.length > 0) setTables(cleanTables);
-        if (cleanComandas && cleanComandas.length > 0) setComandas(cleanComandas);
-        if (cleanCustomers && cleanCustomers.length > 0) setCustomers(cleanCustomers);
-        if (cleanUsers && cleanUsers.length > 0) setUsers(cleanUsers);
-        if (cleanWaiters && cleanWaiters.length > 0) setWaiters(cleanWaiters);
-        if (cleanDrivers && cleanDrivers.length > 0) setDrivers(cleanDrivers);
-        if (cleanOrders && cleanOrders.length > 0) {
-          // Read set of deleted order IDs to prevent deleted orders from re-appearing
+        // Determine if Supabase already holds cloud data (prevents wiping local unsynced admin data on a brand-new empty DB)
+        const previouslySyncedCloud = (() => {
+          try {
+            return localStorage.getItem('fzp_cloud_synced_once') === 'true';
+          } catch {
+            return false;
+          }
+        })();
+
+        const remoteHasAnyData =
+          supSettings !== null ||
+          Boolean(cleanCategories && cleanCategories.length > 0) ||
+          Boolean(cleanProducts && cleanProducts.length > 0) ||
+          Boolean(cleanTables && cleanTables.length > 0) ||
+          Boolean(cleanComandas && cleanComandas.length > 0) ||
+          Boolean(cleanCustomers && cleanCustomers.length > 0) ||
+          Boolean(cleanOrders && cleanOrders.length > 0) ||
+          Boolean(cleanUsers && cleanUsers.length > 0) ||
+          Boolean(cleanWaiters && cleanWaiters.length > 0) ||
+          Boolean(cleanDrivers && cleanDrivers.length > 0);
+
+        if (remoteHasAnyData) {
+          try {
+            localStorage.setItem('fzp_cloud_synced_once', 'true');
+          } catch {}
+        }
+
+        const allowEmptyOverwrite = Boolean(options?.force || previouslySyncedCloud || remoteHasAnyData);
+        const canApply = (tbl: CloudSyncTable) => Boolean(options?.force || !isEntityMutationProtected(tbl));
+
+        const applyListIfChanged = <T,>(
+          setter: React.Dispatch<React.SetStateAction<T[]>>,
+          storageKey: string,
+          incoming: T[] | null,
+          tbl: CloudSyncTable
+        ) => {
+          if (incoming === null || !canApply(tbl)) return;
+          if (incoming.length === 0 && !allowEmptyOverwrite) return;
+          setter((prev) => {
+            if (JSON.stringify(prev) === JSON.stringify(incoming)) {
+              return prev;
+            }
+            writeStorageSilent(storageKey, JSON.stringify(incoming));
+            return incoming;
+          });
+        };
+
+        if (supSettings && canApply('store_settings')) {
+          const sanitized = sanitizeDemoSettings(supSettings);
+          setSettings((prev) => {
+            if (JSON.stringify(prev) === JSON.stringify(sanitized)) return prev;
+            writeStorageSilent('fzp_settings', JSON.stringify(sanitized));
+            return sanitized;
+          });
+        }
+
+        applyListIfChanged(setCategories, 'fzp_categories', cleanCategories, 'categories');
+        applyListIfChanged(setProducts, 'fzp_products', cleanProducts, 'products');
+        applyListIfChanged(setTables, 'fzp_tables', cleanTables, 'tables');
+        applyListIfChanged(setComandas, 'fzp_comandas', cleanComandas, 'comandas');
+        applyListIfChanged(setCustomers, 'fzp_customers', cleanCustomers, 'customers');
+        applyListIfChanged(setWaiters, 'fzp_waiters', cleanWaiters, 'waiters');
+        applyListIfChanged(setDrivers, 'fzp_drivers', cleanDrivers, 'drivers');
+
+        if (cleanUsers !== null && canApply('app_users') && (cleanUsers.length > 0 || allowEmptyOverwrite)) {
+          usersRef.current = cleanUsers;
+          writeStorageSilent('fzp_users', JSON.stringify(cleanUsers));
+          setUsers((prev) => {
+            if (JSON.stringify(prev) === JSON.stringify(cleanUsers)) return prev;
+            return cleanUsers;
+          });
+
+          const activeSessionUser = currentUserRef.current;
+          if (activeSessionUser && cleanUsers.length > 0) {
+            const matchedRemoteUser = cleanUsers.find((u) => u.id === activeSessionUser.id);
+            if (matchedRemoteUser) {
+              if (matchedRemoteUser.status === 'inativo') {
+                setCurrentUser(null);
+              } else if (JSON.stringify(matchedRemoteUser) !== JSON.stringify(activeSessionUser)) {
+                setCurrentUser(matchedRemoteUser);
+              }
+            }
+          }
+        }
+
+        if (cleanOrders !== null && canApply('orders') && (cleanOrders.length > 0 || allowEmptyOverwrite)) {
           let deletedIds = new Set<string>();
           try {
             const raw = localStorage.getItem('fzp_deleted_orders');
@@ -749,18 +892,65 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           const validOrders = cleanOrders.filter((o) => o?.id && !deletedIds.has(String(o.id).trim()));
 
-          // Pre-seed all existing remote orders so they NEVER trigger false alerts on page load/refresh
-          validOrders.forEach((o) => {
-            if (o?.id) processedOrderAlertsRef.current.add(String(o.id).trim());
-            if (o?.code) processedOrderAlertsRef.current.add(String(o.code).trim());
-            markOrderObjectAlerted(o);
+          if (options?.isInitial) {
+            // Pre-seed all existing remote orders so they NEVER trigger false alerts on page load/refresh
+            validOrders.forEach((o) => {
+              if (o?.id) processedOrderAlertsRef.current.add(String(o.id).trim());
+              if (o?.code) processedOrderAlertsRef.current.add(String(o.code).trim());
+              markOrderObjectAlerted(o);
+            });
+          } else if (viewModeRef.current !== 'public' && isBootstrapReadyRef.current) {
+            validOrders.forEach((ord) => {
+              const ordIdStr = String(ord.id || '').trim();
+              const ordCodeStr = ord.code ? String(ord.code).trim() : '';
+              const alreadyKnown =
+                (ordIdStr && processedOrderAlertsRef.current.has(ordIdStr)) ||
+                (ordCodeStr && processedOrderAlertsRef.current.has(ordCodeStr)) ||
+                isOrderObjectAlerted(ord);
+
+              if (!alreadyKnown) {
+                triggerNewOnlineOrderAlert(ord);
+              }
+            });
+          }
+
+          setOrders((prev) => {
+            if (JSON.stringify(prev) === JSON.stringify(validOrders)) return prev;
+            writeStorageSilent('fzp_orders', JSON.stringify(validOrders));
+            return validOrders;
           });
-          setOrders(validOrders);
         }
-        isBootstrapReadyRef.current = true;
-      } catch (err) {
-        // Fallback to local storage
-        isBootstrapReadyRef.current = true;
+
+        return true;
+      } catch {
+        return false;
+      } finally {
+        syncInProgressRef.current = false;
+      }
+    },
+    [isEntityMutationProtected]
+  );
+
+  const syncNowFromSupabase = useCallback(
+    async (options?: { force?: boolean; tables?: CloudSyncTable[] }): Promise<boolean> => {
+      return syncTablesFromCloud(options?.tables, { isInitial: false, force: options?.force ?? true });
+    },
+    [syncTablesFromCloud]
+  );
+
+  // Supabase Initial Sync (loads all remote admin-registered data if Supabase is configured)
+  useEffect(() => {
+    let isMounted = true;
+    async function loadFromSupabase() {
+      try {
+        await syncTablesFromCloud(undefined, { isInitial: true });
+        if (isMounted) {
+          isBootstrapReadyRef.current = true;
+        }
+      } catch {
+        if (isMounted) {
+          isBootstrapReadyRef.current = true;
+        }
       } finally {
         if (isMounted) {
           setIsSyncingInitialData(false);
@@ -771,51 +961,82 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [syncTablesFromCloud]);
 
-  // Periodic polling to fetch new orders from Supabase (for multi-device setups)
+  // Supabase Realtime + Focus/Visibility + Resilient Background Multi-Device Sync
   useEffect(() => {
-    if (viewMode === 'public') return;
+    const publicTables: CloudSyncTable[] = ['store_settings', 'categories', 'products', 'tables'];
+    const operationalTables: CloudSyncTable[] = currentUser
+      ? ['orders', 'tables', 'comandas', 'store_settings']
+      : ['orders', 'tables', 'comandas', 'store_settings', 'app_users'];
+    const allTables: CloudSyncTable[] = [
+      'store_settings',
+      'categories',
+      'products',
+      'tables',
+      'comandas',
+      'customers',
+      'orders',
+      'app_users',
+      'waiters',
+      'drivers',
+    ];
 
-    const interval = setInterval(async () => {
-      try {
-        if (!isBootstrapReadyRef.current) return;
-        const supOrders = await syncOrdersFromSupabase();
-        if (supOrders && supOrders.length > 0) {
-          let deletedIds = new Set<string>();
-          try {
-            const raw = localStorage.getItem('fzp_deleted_orders');
-            if (raw) deletedIds = new Set(JSON.parse(raw));
-          } catch {}
+    const watchedTables = viewMode === 'public' ? publicTables : allTables;
+    const pendingRealtimeTables = new Set<CloudSyncTable>();
+    let realtimeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-          const validOrders = filterNonDemoOrders(supOrders).filter(
-            (o) => o?.id && !deletedIds.has(String(o.id).trim())
-          );
-          let hasNewOrders = false;
-          validOrders.forEach((ord) => {
-            const ordIdStr = String(ord.id || '').trim();
-            const ordCodeStr = ord.code ? String(ord.code).trim() : '';
-            const alreadyKnown =
-              (ordIdStr && processedOrderAlertsRef.current.has(ordIdStr)) ||
-              (ordCodeStr && processedOrderAlertsRef.current.has(ordCodeStr)) ||
-              isOrderObjectAlerted(ord);
+    const flushRealtimeTables = () => {
+      if (pendingRealtimeTables.size === 0) return;
+      const batch = Array.from(pendingRealtimeTables);
+      pendingRealtimeTables.clear();
+      syncTablesFromCloud(batch, { isInitial: false }).catch(() => {});
+    };
 
-            if (!alreadyKnown) {
-              hasNewOrders = true;
-              triggerNewOnlineOrderAlert(ord);
-            }
-          });
+    const unsubscribeRealtime = subscribeToSupabaseChanges(watchedTables, (changedTable) => {
+      if (!isBootstrapReadyRef.current) return;
+      pendingRealtimeTables.add(changedTable);
+      if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
+      realtimeDebounceTimer = setTimeout(flushRealtimeTables, 300);
+    });
 
-          if (hasNewOrders) {
-            setOrders(validOrders);
-            writeStorageSilent('fzp_orders', JSON.stringify(validOrders));
-          }
-        }
-      } catch {}
-    }, 6000);
+    const handleResumeSync = () => {
+      if (!isBootstrapReadyRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      syncTablesFromCloud(viewMode === 'public' ? publicTables : allTables, { isInitial: false }).catch(() => {});
+    };
 
-    return () => clearInterval(interval);
-  }, [viewMode]);
+    window.addEventListener('focus', handleResumeSync);
+    window.addEventListener('online', handleResumeSync);
+    document.addEventListener('visibilitychange', handleResumeSync);
+
+    let pollCount = 0;
+    const intervalMs = viewMode === 'public' ? 8000 : 5000;
+    const interval = setInterval(() => {
+      if (!isBootstrapReadyRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      pollCount += 1;
+
+      if (viewMode === 'public') {
+        syncTablesFromCloud(publicTables, { isInitial: false }).catch(() => {});
+      } else if (pollCount % 3 === 0) {
+        // Every 15s sync all 10 tables (products, categories, customers, users, waiters, drivers, orders, tables, comandas, settings)
+        syncTablesFromCloud(allTables, { isInitial: false }).catch(() => {});
+      } else {
+        // Every 5s sync fast-changing operational tables
+        syncTablesFromCloud(operationalTables, { isInitial: false }).catch(() => {});
+      }
+    }, intervalMs);
+
+    return () => {
+      unsubscribeRealtime();
+      if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
+      window.removeEventListener('focus', handleResumeSync);
+      window.removeEventListener('online', handleResumeSync);
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      clearInterval(interval);
+    };
+  }, [viewMode, Boolean(currentUser), syncTablesFromCloud]);
 
   useEffect(() => {
     if (currentUser) {
@@ -845,7 +1066,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: 'Por favor, digite a senha ou PIN de acesso.' };
     }
 
-    const found = users.find(
+    const storedUsers = filterNonDemoUsers(loadFromStorage<AppUser[]>('fzp_users', []));
+    const availableUsers = usersRef.current.length > 0 ? usersRef.current : storedUsers;
+
+    const found = availableUsers.find(
       (u) =>
         u.email.toLowerCase() === cleanId ||
         u.id.toLowerCase() === cleanId ||
@@ -903,23 +1127,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const addUser = (userData: Omit<AppUser, 'id'>, autoLogin?: boolean) => {
+  const addUser = (userData: Omit<AppUser, 'id'>) => {
     const newUser: AppUser = {
       ...userData,
-      id: `usr-${Date.now()}`,
+      id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     };
+    usersRef.current = [newUser, ...usersRef.current];
     setUsers((prev) => [newUser, ...prev]);
-    upsertUserToSupabase(newUser).catch(() => {});
-
-    if (autoLogin && users.length === 0 && newUser.role === 'admin') {
-      try {
-        sessionStorage.setItem('fzp_admin_session', JSON.stringify(newUser));
-        localStorage.removeItem('fzp_current_user');
-        localStorage.removeItem('fzp_user_logged_out');
-      } catch {}
-      setCurrentUser(newUser);
-      setViewMode('admin');
-    }
+    persistEntityMutation('app_users', () => upsertUserToSupabase(newUser));
 
     addToast({
       title: 'Usuário criado com sucesso',
@@ -929,19 +1144,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateUser = (id: string, userData: Partial<AppUser>) => {
-    setUsers((prev) =>
-      prev.map((u) => {
-        if (u.id === id) {
-          const updated = { ...u, ...userData };
-          if (currentUser?.id === id) {
-            setCurrentUser(updated);
-          }
-          upsertUserToSupabase(updated).catch(() => {});
-          return updated;
-        }
-        return u;
-      })
-    );
+    const existing = users.find((u) => u.id === id);
+    if (!existing) return;
+    const updatedUser: AppUser = { ...existing, ...userData };
+
+    setUsers((prev) => prev.map((u) => (u.id === id ? updatedUser : u)));
+    if (currentUser?.id === id) {
+      setCurrentUser(updatedUser);
+    }
+    persistEntityMutation('app_users', () => upsertUserToSupabase(updatedUser));
   };
 
   const deleteUser = (id: string) => {
@@ -960,7 +1171,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     setUsers((prev) => prev.filter((u) => u.id !== id));
-    deleteUserFromSupabase(id).catch(() => {});
+    persistEntityMutation('app_users', () => deleteUserFromSupabase(id));
 
     if (currentUser?.id === id) {
       setCurrentUser(null);
@@ -1176,21 +1387,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (updated) {
-      upsertStoreSettingsToSupabase(updated).catch(() => {});
+      const toSave = updated;
+      persistEntityMutation('store_settings', () => upsertStoreSettingsToSupabase(toSave));
     }
   };
 
   const addProduct = (productData: Omit<Product, 'id'>) => {
     const newProduct: Product = {
       ...productData,
-      id: `prod-${Date.now()}`,
+      id: `prod-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     };
     setProducts((prev) => {
       const next = [newProduct, ...prev];
       safeSetItem('fzp_products', JSON.stringify(next));
       return next;
     });
-    upsertProductToSupabase(newProduct).catch(() => {});
+    persistEntityMutation('products', () => upsertProductToSupabase(newProduct));
   };
 
   const updateProduct = (id: string, productData: Partial<Product>) => {
@@ -1208,7 +1420,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (updatedProduct) {
-      upsertProductToSupabase(updatedProduct).catch(() => {});
+      const toSave = updatedProduct;
+      persistEntityMutation('products', () => upsertProductToSupabase(toSave));
     }
   };
 
@@ -1221,7 +1434,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       safeSetItem('fzp_products', JSON.stringify(next));
       return next;
     });
-    deleteProductFromSupabase(id).catch(() => {});
+    persistEntityMutation('products', () => deleteProductFromSupabase(id));
     if (deletedName) {
       addToast({
         title: 'Produto Excluído',
@@ -1246,9 +1459,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (updatedProduct) {
-      const isAvailable = (updatedProduct as Product).available;
-      const prodName = (updatedProduct as Product).name;
-      upsertProductToSupabase(updatedProduct).catch(() => {});
+      const toSave = updatedProduct as Product;
+      const isAvailable = toSave.available;
+      const prodName = toSave.name;
+      persistEntityMutation('products', () => upsertProductToSupabase(toSave));
       addToast({
         title: isAvailable ? 'Produto Disponível' : 'Produto Pausado',
         message: `O produto "${prodName}" agora está ${isAvailable ? 'disponível' : 'pausado'} no cardápio.`,
@@ -1260,14 +1474,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const addCategory = (categoryData: Omit<Category, 'id'>) => {
     const newCat: Category = {
       ...categoryData,
-      id: `cat-${Date.now()}`,
+      id: `cat-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     };
     setCategories((prev) => {
       const next = [...prev, newCat];
       safeSetItem('fzp_categories', JSON.stringify(next));
       return next;
     });
-    upsertCategoryToSupabase(newCat).catch(() => {});
+    persistEntityMutation('categories', () => upsertCategoryToSupabase(newCat));
     addToast({
       title: 'Categoria Criada',
       message: `A categoria "${newCat.name}" foi adicionada com sucesso.`,
@@ -1290,7 +1504,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (updatedCat) {
-      upsertCategoryToSupabase(updatedCat).catch(() => {});
+      const toSave = updatedCat;
+      persistEntityMutation('categories', () => upsertCategoryToSupabase(toSave));
     }
     addToast({
       title: 'Categoria Atualizada',
@@ -1308,7 +1523,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       safeSetItem('fzp_categories', JSON.stringify(next));
       return next;
     });
-    deleteCategoryFromSupabase(id).catch(() => {});
+    persistEntityMutation('categories', () => deleteCategoryFromSupabase(id));
     if (catName) {
       addToast({
         title: 'Categoria Excluída',
@@ -1326,32 +1541,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     const newCustomer: Customer = {
       ...data,
-      id: `cli-${Date.now()}`,
+      id: `cli-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       totalSpent: 0,
       totalOrders: 0,
       createdAt: new Date().toISOString().split('T')[0],
     };
     setCustomers((prev) => [newCustomer, ...prev]);
-    upsertCustomerToSupabase(newCustomer).catch(() => {});
+    persistEntityMutation('customers', () => upsertCustomerToSupabase(newCustomer));
     return newCustomer;
   };
 
   const updateCustomer = (id: string, data: Partial<Customer>) => {
+    let updatedCustomer: Customer | null = null;
     setCustomers((prev) =>
       prev.map((c) => {
         if (c.id === id) {
-          const updated = { ...c, ...data };
-          upsertCustomerToSupabase(updated).catch(() => {});
-          return updated;
+          updatedCustomer = { ...c, ...data };
+          return updatedCustomer;
         }
         return c;
       })
     );
+    if (updatedCustomer) {
+      const toSave = updatedCustomer;
+      persistEntityMutation('customers', () => upsertCustomerToSupabase(toSave));
+    }
   };
 
   const deleteCustomer = (id: string) => {
     setCustomers((prev) => prev.filter((c) => c.id !== id));
-    deleteCustomerFromSupabase(id).catch(() => {});
+    persistEntityMutation('customers', () => deleteCustomerFromSupabase(id));
   };
 
   // Cart
@@ -1379,10 +1598,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Create Order
   const createOrder = (orderData: Omit<Order, 'id' | 'code' | 'createdAt'>): Order => {
-    const nextCodeNumber = 1046 + orders.length;
+    const maxCodeNum = orders.reduce((max, o) => {
+      const num = parseInt(String(o.code || '').replace(/\D/g, ''), 10);
+      return Number.isFinite(num) && num > max ? num : max;
+    }, 1045);
+    const nextCodeNumber = maxCodeNum + 1;
     const newOrder: Order = {
       ...orderData,
-      id: `ord-${Date.now()}`,
+      id: `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       code: `#${nextCodeNumber}`,
       createdAt: new Date().toISOString(),
     };
@@ -1393,7 +1616,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     markOrderObjectAlerted(newOrder);
 
     setOrders((prev) => [newOrder, ...prev]);
-    upsertOrderToSupabase(newOrder).catch(() => {});
+    persistEntityMutation('orders', () => upsertOrderToSupabase(newOrder));
 
     // Trigger visual Toast notification & audio alert ONLY for new pending orders when in admin mode
     const isPdv = newOrder.type === 'pdv';
@@ -1414,48 +1637,82 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         autoClose: true,
       });
 
-      handleDigitalMenuOrderAlerts(newOrder, setSelectedReceiptOrder);
+      handleDigitalMenuOrderAlerts(newOrder, setSelectedReceiptOrder, settings);
     }
 
-    // Update customer stats if applicable
+    // Update or create customer stats if phone is provided
     if (orderData.customer?.phone) {
       const cleanPhone = orderData.customer.phone.replace(/\D/g, '');
-      setCustomers((prev) =>
-        prev.map((c) => {
-          if (c.phone.replace(/\D/g, '') === cleanPhone) {
-            const updated = {
-              ...c,
-              totalOrders: c.totalOrders + 1,
-              totalSpent: c.totalSpent + newOrder.total,
-            };
-            upsertCustomerToSupabase(updated).catch(() => {});
-            return updated;
-          }
-          return c;
-        })
-      );
+      if (cleanPhone.length >= 8) {
+        const existingCustomer = customers.find((c) => c.phone.replace(/\D/g, '') === cleanPhone);
+        if (existingCustomer) {
+          const updatedCustomer: Customer = {
+            ...existingCustomer,
+            totalOrders: existingCustomer.totalOrders + 1,
+            totalSpent: existingCustomer.totalSpent + newOrder.total,
+            ...(orderData.customer.address && !existingCustomer.address
+              ? {
+                  address: {
+                    street: orderData.customer.address,
+                    number: '',
+                    neighborhood: '',
+                    city: '',
+                  },
+                }
+              : {}),
+          };
+          setCustomers((prev) => prev.map((c) => (c.id === existingCustomer.id ? updatedCustomer : c)));
+          persistEntityMutation('customers', () => upsertCustomerToSupabase(updatedCustomer));
+        } else {
+          const createdCustomer: Customer = {
+            id: `cli-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            name: orderData.customer.name || 'Cliente',
+            phone: cleanPhone,
+            totalOrders: 1,
+            totalSpent: newOrder.total,
+            createdAt: new Date().toISOString().split('T')[0],
+            ...(orderData.customer.address
+              ? {
+                  address: {
+                    street: orderData.customer.address,
+                    number: '',
+                    neighborhood: '',
+                    city: '',
+                  },
+                }
+              : {}),
+          };
+          setCustomers((prev) => [createdCustomer, ...prev]);
+          persistEntityMutation('customers', () => upsertCustomerToSupabase(createdCustomer));
+        }
+      }
     }
 
     return newOrder;
   };
 
   const updateOrderStatus = (orderId: string, status: OrderStatus) => {
+    let updatedOrder: Order | null = null;
     setOrders((prev) =>
       prev.map((ord) => {
         if (ord.id === orderId) {
-          const updated = { ...ord, status };
-          upsertOrderToSupabase(updated).catch(() => {});
-          return updated;
+          updatedOrder = { ...ord, status };
+          return updatedOrder;
         }
         return ord;
       })
     );
+    if (updatedOrder) {
+      const toSave = updatedOrder;
+      persistEntityMutation('orders', () => upsertOrderToSupabase(toSave));
+    }
   };
 
   const updateOrderPaymentMethod = (orderId: string, paymentMethod: PaymentMethod) => {
     let orderCode = '';
     let orderTotal = 0;
     let isPgSettled = false;
+    let updatedOrder: Order | null = null;
     const isPendingMethod = paymentMethod === 'pg' || paymentMethod === 'parcial';
     const newPaymentStatus: 'pendente' | 'pago' = isPendingMethod ? 'pendente' : 'pago';
 
@@ -1489,12 +1746,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             remainingAmount: isPendingMethod ? remainingBefore : 0,
             partialPayments: nextPartials,
           };
-          upsertOrderToSupabase(updated).catch(() => {});
+          updatedOrder = updated;
           return updated;
         }
         return ord;
       })
     );
+
+    if (updatedOrder) {
+      const toSave = updatedOrder;
+      persistEntityMutation('orders', () => upsertOrderToSupabase(toSave));
+    }
 
     if (isPgSettled) {
       addToast({
@@ -1523,6 +1785,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let orderCode = '';
     let settledCompletely = false;
     let remainingAfter = 0;
+    let updatedOrder: Order | null = null;
 
     setOrders((prev) =>
       prev.map((ord) => {
@@ -1554,10 +1817,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           remainingAmount: remainingAfter,
           partialPayments: nextPartials,
         };
-        upsertOrderToSupabase(updated).catch(() => {});
+        updatedOrder = updated;
         return updated;
       })
     );
+
+    if (updatedOrder) {
+      const toSave = updatedOrder;
+      persistEntityMutation('orders', () => upsertOrderToSupabase(toSave));
+    }
 
     addToast({
       title: settledCompletely ? `Conta Totalmente Quitada! (${orderCode})` : `Pagamento Parcial Registrado (${orderCode})`,
@@ -1580,7 +1848,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       set.add(String(orderId).trim());
       localStorage.setItem('fzp_deleted_orders', JSON.stringify(Array.from(set).slice(-500)));
     } catch {}
-    deleteOrderFromSupabase(orderId).catch(() => {});
+    persistEntityMutation('orders', () => deleteOrderFromSupabase(orderId));
   };
 
   // Tables
@@ -1600,7 +1868,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       openedAt: initialStatus === 'ocupada' ? new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : undefined,
     };
     setTables((prev) => [...prev, newTable]);
-    upsertTableToSupabase(newTable).catch(() => {});
+    persistEntityMutation('tables', () => upsertTableToSupabase(newTable));
 
     // Auto-create an open comanda if customerName is provided or status is occupied
     if (initialStatus === 'ocupada') {
@@ -1625,18 +1893,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.setItem('fzp_tables_initialized', 'true');
 
     // Close/remove any active open comanda for this deleted table
-    setComandas((prevComandas) => {
-      const openComanda = prevComandas.find((c) => c.tableId === tableIdNum && c.status === 'aberta');
-      if (openComanda) {
-        const nextComandas = prevComandas.filter((c) => c.id !== openComanda.id);
-        deleteComandaFromSupabase(openComanda.id).catch(() => {});
-        setSWRCache('fzp_comandas', nextComandas, 'admin');
-        return nextComandas;
-      }
-      return prevComandas;
-    });
+    const openComanda = comandas.find((c) => Number(c.tableNumber) === tableIdNum && c.status === 'aberta');
+    if (openComanda) {
+      const nextComandas = comandas.filter((c) => c.id !== openComanda.id);
+      setComandas(nextComandas);
+      setSWRCache('fzp_comandas', nextComandas, 'admin');
+      persistEntityMutation('comandas', () => deleteComandaFromSupabase(openComanda.id));
+    }
 
-    deleteTableFromSupabase(String(tableIdNum)).catch(() => {});
+    persistEntityMutation('tables', () => deleteTableFromSupabase(String(tableIdNum)));
 
     addToast({
       title: 'Mesa Removida',
@@ -1648,6 +1913,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateTableStatus = (tableId: number, status: Table['status'], customerName?: string) => {
     const isLivre = status === 'livre';
+    let updatedTable: Table | null = null;
     setTables((prev) =>
       prev.map((t) => {
         if (t.id === Number(tableId)) {
@@ -1658,15 +1924,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             customerName: isLivre ? undefined : (customerName !== undefined ? (customerName.trim() || undefined) : t.customerName),
             currentOrderIds: isLivre ? [] : t.currentOrderIds,
           };
-          upsertTableToSupabase(updated).catch(() => {});
+          updatedTable = updated;
           return updated;
         }
         return t;
       })
     );
+    if (updatedTable) {
+      const toSave = updatedTable;
+      persistEntityMutation('tables', () => upsertTableToSupabase(toSave));
+    }
   };
 
   const updateTable = (id: number, data: Partial<Pick<Table, 'name' | 'capacity' | 'waiterName' | 'customerName' | 'status'>>) => {
+    let updatedTable: Table | null = null;
     setTables((prev) =>
       prev.map((t) => {
         if (t.id === id) {
@@ -1688,19 +1959,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               ? undefined
               : (t.openedAt || new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })),
           };
-          upsertTableToSupabase(updated).catch(() => {});
+          updatedTable = updated;
           return updated;
         }
         return t;
       })
     );
+    if (updatedTable) {
+      const toSave = updatedTable;
+      persistEntityMutation('tables', () => upsertTableToSupabase(toSave));
+    }
 
+    const updatedComandasToSave: Comanda[] = [];
     if (data.status === 'livre') {
       setComandas((prev) =>
         prev.map((c) => {
           if (c.tableNumber === id && c.status === 'aberta') {
             const updated: Comanda = { ...c, status: 'fechada' };
-            upsertComandaToSupabase(updated).catch(() => {});
+            updatedComandasToSave.push(updated);
             return updated;
           }
           return c;
@@ -1712,13 +1988,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         prev.map((c) => {
           if (c.tableNumber === id && c.status === 'aberta') {
             const updated = { ...c, customerName: newCustName || `Cliente ${data.name || `Mesa ${id}`}` };
-            upsertComandaToSupabase(updated).catch(() => {});
+            updatedComandasToSave.push(updated);
             return updated;
           }
           return c;
         })
       );
     }
+    updatedComandasToSave.forEach((c) => {
+      persistEntityMutation('comandas', () => upsertComandaToSupabase(c));
+    });
 
     addToast({
       title: 'Mesa Atualizada',
@@ -1750,34 +2029,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Comandas
   const createComanda = (customerName: string, customerPhone?: string, tableNumber?: number): Comanda => {
     const newComanda: Comanda = {
-      id: `cmd-${Date.now()}`,
+      id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       code: `C-${Math.floor(100 + Math.random() * 900)}`,
       customerName: customerName || 'Cliente sem nome',
       customerPhone,
       tableNumber,
       status: 'aberta',
       items: [],
-      createdAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+      createdAt: new Date().toISOString(),
       total: 0,
     };
     setComandas((prev) => [newComanda, ...prev]);
-    upsertComandaToSupabase(newComanda).catch(() => {});
+    persistEntityMutation('comandas', () => upsertComandaToSupabase(newComanda));
     return newComanda;
   };
 
   const addItemToComanda = (comandaId: string, item: CartItem) => {
+    let updatedComanda: Comanda | null = null;
     setComandas((prev) =>
       prev.map((c) => {
         if (c.id === comandaId) {
           const newItems = [...c.items, item];
           const newTotal = newItems.reduce((acc, it) => acc + it.unitTotal * it.quantity, 0);
           const updated = { ...c, items: newItems, total: newTotal };
-          upsertComandaToSupabase(updated).catch(() => {});
+          updatedComanda = updated;
           return updated;
         }
         return c;
       })
     );
+    if (updatedComanda) {
+      const toSave = updatedComanda;
+      persistEntityMutation('comandas', () => upsertComandaToSupabase(toSave));
+    }
   };
 
   const addComandaPartialPayment = (
@@ -1790,6 +2074,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (cleanAmount <= 0) return;
 
     let remainingOnTable = 0;
+    let updatedComanda: Comanda | null = null;
     setComandas((prev) =>
       prev.map((c) => {
         if (c.id !== comandaId) return c;
@@ -1809,10 +2094,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           paidAmount: nextPaid,
           partialPayments: [...(c.partialPayments || []), entry],
         };
-        upsertComandaToSupabase(updated).catch(() => {});
+        updatedComanda = updated;
         return updated;
       })
     );
+    if (updatedComanda) {
+      const toSave = updatedComanda;
+      persistEntityMutation('comandas', () => upsertComandaToSupabase(toSave));
+    }
 
     addToast({
       title: 'Pagamento Parcial Lançado na Mesa',
@@ -1904,16 +2193,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     // Mark comanda as closed and close any other open comandas for this table
+    const closedComandas: Comanda[] = [];
     setComandas((prev) =>
       prev.map((c) => {
         if (c.id === comandaId || (comanda.tableNumber && c.tableNumber === comanda.tableNumber && c.status === 'aberta')) {
           const updated: Comanda = { ...c, status: 'fechada' };
-          upsertComandaToSupabase(updated).catch(() => {});
+          closedComandas.push(updated);
           return updated;
         }
         return c;
       })
     );
+    closedComandas.forEach((c) => {
+      persistEntityMutation('comandas', () => upsertComandaToSupabase(c));
+    });
 
     // If linked to a table, set table as free
     if (comanda.tableNumber) {
@@ -2034,14 +2327,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addWaiter = (data: { name: string; phone: string }) => {
     const newW: Waiter = {
-      id: `gar-${Date.now()}`,
+      id: `gar-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       name: data.name,
       phone: data.phone,
       status: 'ativo',
       activeTables: 0,
     };
     setWaiters((prev) => [...prev, newW]);
-    upsertWaiterToSupabase(newW).catch(() => {});
+    persistEntityMutation('waiters', () => upsertWaiterToSupabase(newW));
     addToast({
       title: 'Garçom Cadastrado',
       message: `${newW.name} cadastrado na equipe!`,
@@ -2051,19 +2344,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteWaiter = (id: string) => {
     setWaiters((prev) => prev.filter((w) => w.id !== id));
-    deleteWaiterFromSupabase(id).catch(() => {});
+    persistEntityMutation('waiters', () => deleteWaiterFromSupabase(id));
   };
 
   const addDriver = (data: { name: string; phone: string }) => {
     const newD: DeliveryDriver = {
-      id: `ent-${Date.now()}`,
+      id: `ent-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       name: data.name,
       phone: data.phone,
       status: 'disponivel',
       completedToday: 0,
     };
     setDrivers((prev) => [...prev, newD]);
-    upsertDriverToSupabase(newD).catch(() => {});
+    persistEntityMutation('drivers', () => upsertDriverToSupabase(newD));
     addToast({
       title: 'Entregador Cadastrado',
       message: `${newD.name} cadastrado na equipe!`,
@@ -2073,7 +2366,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteDriver = (id: string) => {
     setDrivers((prev) => prev.filter((d) => d.id !== id));
-    deleteDriverFromSupabase(id).catch(() => {});
+    persistEntityMutation('drivers', () => deleteDriverFromSupabase(id));
   };
 
   return (
@@ -2152,6 +2445,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         exportDatabaseJSON,
         importDatabaseJSON,
         performManualBackup,
+        syncNowFromSupabase,
       }}
     >
       {children}

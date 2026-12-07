@@ -40,6 +40,29 @@ function safeParse<T>(data: any, fallback: T): T {
   }
 }
 
+// Helper to ensure Postgres TIMESTAMPTZ columns always receive a valid ISO timestamp
+function toValidIsoTimestamp(value?: string): string {
+  if (value && typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed && !Number.isNaN(Date.parse(trimmed))) {
+      return trimmed;
+    }
+  }
+  return new Date().toISOString();
+}
+
+export type CloudSyncTable =
+  | 'categories'
+  | 'products'
+  | 'customers'
+  | 'orders'
+  | 'tables'
+  | 'comandas'
+  | 'waiters'
+  | 'drivers'
+  | 'store_settings'
+  | 'app_users';
+
 // ==========================================
 // TEST CONNECTION
 // ==========================================
@@ -345,7 +368,7 @@ export async function upsertOrderToSupabase(order: Order): Promise<boolean> {
       code: order.code,
       type: order.type,
       status: order.status,
-      created_at: order.createdAt,
+      created_at: toValidIsoTimestamp(order.createdAt),
       customer: serializedCustomer,
       table_number: order.tableNumber || null,
       comanda_number: order.comandaNumber || null,
@@ -499,7 +522,7 @@ export async function upsertComandaToSupabase(comanda: Comanda): Promise<boolean
     table_number: comanda.tableNumber || null,
     status: comanda.status,
     items: comanda.items || [],
-    created_at: comanda.createdAt,
+    created_at: toValidIsoTimestamp(comanda.createdAt),
     total: comanda.total,
   };
 
@@ -875,56 +898,129 @@ export async function upsertStoreSettingsToSupabase(settings: StoreSettings): Pr
   const supabase = getSupabase();
   if (!supabase) return false;
 
+  const basePayload = {
+    id: 'default',
+    data: settings,
+    name: settings.name,
+    slogan: settings.slogan,
+    phone: settings.phone,
+    whatsapp_phone: settings.whatsappPhone || null,
+    address: settings.address,
+    cnpj: settings.cnpj,
+    pix_key: settings.pixKey,
+    pix_name: settings.pixName || null,
+    pix_city: settings.pixCity || null,
+    delivery_fee_default: settings.deliveryFeeDefault,
+    is_open: settings.isOpen,
+    is_store_active: settings.isStoreActive !== false,
+    allow_orders_when_closed: settings.allowOrdersWhenClosed || false,
+    store_timezone: settings.storeTimezone || 'America/Sao_Paulo',
+    weekly_schedule: settings.weeklySchedule || [],
+    operating_hours: settings.operatingHours || '',
+    logo_url: settings.logoUrl || '',
+    auto_send_whatsapp: settings.autoSendWhatsApp,
+    enable_whatsapp_bot: settings.enableWhatsAppBot || false,
+    welcome_whatsapp_msg: settings.welcomeWhatsAppMsg,
+    order_confirmed_msg: settings.orderConfirmedMsg || null,
+    order_dispatched_msg: settings.orderDispatchedMsg || null,
+    order_ready_msg: settings.orderReadyMsg || null,
+    pix_request_msg: settings.pixRequestMsg || null,
+    thermal_paper_width: settings.thermalPaperWidth || '80mm',
+    menu_slug: settings.menuSlug || null,
+    custom_domain: settings.customDomain || null,
+  };
+
+  const extendedPayload = {
+    ...basePayload,
+    printer_name: settings.printerName || null,
+    printer_model: settings.printerModel || null,
+    printer_location: settings.printerLocation || null,
+    printer_interface: settings.printerInterface || 'padrao_sistema',
+    printer_ip_address: settings.printerIpAddress || null,
+    printer_cut_paper: settings.printerCutPaper ?? true,
+    printer_beep_alert: settings.printerBeepAlert ?? true,
+    auto_print_online_orders: settings.autoPrintOnlineOrders ?? true,
+    auto_print_pdv_orders: settings.autoPrintPdvOrders ?? true,
+    auto_print_table_bills: settings.autoPrintTableBills ?? true,
+    auto_print_silent_mode: settings.autoPrintSilentMode ?? false,
+  };
+
   try {
-    const { error } = await supabase.from('store_settings').upsert({
-      id: 'default',
-      data: settings,
-      name: settings.name,
-      slogan: settings.slogan,
-      phone: settings.phone,
-      whatsapp_phone: settings.whatsappPhone || null,
-      address: settings.address,
-      cnpj: settings.cnpj,
-      pix_key: settings.pixKey,
-      pix_name: settings.pixName || null,
-      pix_city: settings.pixCity || null,
-      delivery_fee_default: settings.deliveryFeeDefault,
-      is_open: settings.isOpen,
-      is_store_active: settings.isStoreActive !== false,
-      allow_orders_when_closed: settings.allowOrdersWhenClosed || false,
-      store_timezone: settings.storeTimezone || 'America/Sao_Paulo',
-      weekly_schedule: settings.weeklySchedule || [],
-      operating_hours: settings.operatingHours || '',
-      logo_url: settings.logoUrl || '',
-      auto_send_whatsapp: settings.autoSendWhatsApp,
-      enable_whatsapp_bot: settings.enableWhatsAppBot || false,
-      welcome_whatsapp_msg: settings.welcomeWhatsAppMsg,
-      order_confirmed_msg: settings.orderConfirmedMsg || null,
-      order_dispatched_msg: settings.orderDispatchedMsg || null,
-      order_ready_msg: settings.orderReadyMsg || null,
-      pix_request_msg: settings.pixRequestMsg || null,
-      thermal_paper_width: settings.thermalPaperWidth || '80mm',
-      printer_name: settings.printerName || null,
-      printer_model: settings.printerModel || null,
-      printer_location: settings.printerLocation || null,
-      printer_interface: settings.printerInterface || 'padrao_sistema',
-      printer_ip_address: settings.printerIpAddress || null,
-      printer_cut_paper: settings.printerCutPaper ?? true,
-      printer_beep_alert: settings.printerBeepAlert ?? true,
-      auto_print_online_orders: settings.autoPrintOnlineOrders ?? true,
-      auto_print_pdv_orders: settings.autoPrintPdvOrders ?? true,
-      auto_print_table_bills: settings.autoPrintTableBills ?? true,
-      auto_print_silent_mode: settings.autoPrintSilentMode ?? false,
-      menu_slug: settings.menuSlug || null,
-      custom_domain: settings.customDomain || null,
-    });
+    const { error } = await supabase.from('store_settings').upsert(extendedPayload);
     if (error) {
+      const msg = error.message || '';
+      if (
+        error.code === 'PGRST204' ||
+        error.code === '42703' ||
+        msg.includes('column') ||
+        msg.includes('printer_') ||
+        msg.includes('auto_print_')
+      ) {
+        const { error: baseErr } = await supabase.from('store_settings').upsert(basePayload);
+        if (!baseErr) return true;
+        // Final fallback: store complete StoreSettings object inside data JSONB
+        const { error: minErr } = await supabase
+          .from('store_settings')
+          .upsert({ id: 'default', data: settings, name: settings.name, is_open: settings.isOpen });
+        if (minErr) {
+          console.error('[Supabase Upsert Error - StoreSettings Fallback]:', minErr.message);
+          return false;
+        }
+        return true;
+      }
       console.error('[Supabase Upsert Error - StoreSettings]:', error.message);
       return false;
     }
     return true;
   } catch {
     return false;
+  }
+}
+
+// ==========================================
+// REALTIME SUBSCRIPTION (MULTI-BROWSER / MULTI-DEVICE)
+// ==========================================
+export function subscribeToSupabaseChanges(
+  tablesToWatch: CloudSyncTable[],
+  onTableChanged: (table: CloudSyncTable) => void
+): () => void {
+  const supabase = getSupabase();
+  if (!supabase || tablesToWatch.length === 0) {
+    return () => {};
+  }
+
+  try {
+    const channelName = `fzp_cloud_sync_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    let channel = supabase.channel(channelName);
+
+    tablesToWatch.forEach((tbl) => {
+      channel = channel.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: tbl },
+        () => {
+          onTableChanged(tbl);
+        }
+      );
+      if (tbl === 'app_users') {
+        channel = channel.on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'users' },
+          () => {
+            onTableChanged('app_users');
+          }
+        );
+      }
+    });
+
+    channel.subscribe();
+
+    return () => {
+      try {
+        supabase.removeChannel(channel);
+      } catch {}
+    };
+  } catch {
+    return () => {};
   }
 }
 
